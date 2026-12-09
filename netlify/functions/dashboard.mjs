@@ -1,4 +1,4 @@
-import { authorized, csrf, latest, password, statuses } from "../../lib/core.mjs";
+import { authorized, csrf, latest, normalizeUid, password, statuses } from "../../lib/core.mjs";
 import { read, update } from "../../lib/store.mjs";
 
 const UID = /^(?:https?:\/\/(?:www\.|m\.)?weibo\.com\/u\/)?([0-9]{1,20})\/?$/;
@@ -35,17 +35,27 @@ export default async function dashboard(request) {
     const values = await request.formData();
     if (values.get("csrf") !== csrf()) return response("页面已过期，请刷新", 403);
     const action = values.get("action");
-    const uid = values.get("uid");
+    const submittedUid = values.get("uid");
     if (action === "add") {
       const lines = String(values.get("uids") || "").split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
       const matches = lines.map(line => UID.exec(line));
       if (!matches.length || matches.some(x => !x)) return page('<a href="/">返回</a><p>每行请输入一个 UID 或微博主页链接。</p>',400);
-      await update(state => {
-        for (const match of matches) state.accounts[match[1]] = true;
+      const unique = new Set(matches.map(match => normalizeUid(match[1])));
+      const counts = await update(state => {
+        let added = 0;
+        let restored = 0;
+        for (const uid of unique) {
+          if (state.accounts[uid]) continue;
+          if (Object.hasOwn(state.accounts, uid)) restored++;
+          else added++;
+          state.accounts[uid] = true;
+        }
+        return { added, restored, skipped: matches.length - added - restored };
       });
-      return redirect("/");
+      return redirect("/?" + new URLSearchParams(counts));
     }
-    if (typeof uid !== "string" || !/^[0-9]{1,20}$/.test(uid)) return response("UID 无效",400);
+    if (typeof submittedUid !== "string" || !/^[0-9]{1,20}$/.test(submittedUid)) return response("UID 无效",400);
+    const uid = normalizeUid(submittedUid);
     if (action === "archive") {
       await update(state => { if (uid in state.accounts) state.accounts[uid] = false; });
       return redirect("/");
@@ -72,7 +82,7 @@ export default async function dashboard(request) {
       {"Content-Type":"text/csv; charset=utf-8","Content-Disposition":'attachment; filename="superlike-history.csv"'});
   }
   if (url.pathname.endsWith("/history")) {
-    const uid = url.searchParams.get("uid");
+    const uid = normalizeUid(url.searchParams.get("uid") || "");
     if (!Object.hasOwn(state.accounts, uid)) return response("账号不存在",404);
     const options = statuses.map(v=>`<option>${v}</option>`).join("");
     const records = state.history.filter(r=>r.uid===uid).reverse();
@@ -87,12 +97,15 @@ export default async function dashboard(request) {
     return [`<a href="/history?uid=${uid}">${uid}</a>`, ...[r?.nickname,...(r?.values || ["待查","待查"]),r?.note].map(escape),
       form("/",field(uid)+'<button name="action" value="archive">移出</button>')];
   });
+  const counts = ["added", "restored", "skipped"].map(key => url.searchParams.get(key));
+  const notice = counts.every(value => /^[0-9]+$/.test(value || ""))
+    ? `<p role="status">新增 ${counts[0]} 筆 · 恢復 ${counts[1]} 筆 · 略過重複 ${counts[2]} 筆</p>` : "";
   const job = state.job;
   const busy = job?.running && Date.now() - job.started < 900000;
   const controls = busy ? "" : form("/.netlify/functions/run-background",
     '<button name="scope" value="all">查全部</button><button name="scope" value="new">只查新增</button><button name="scope" value="review">重查待复核</button>')
     .replace("<form ",'<form target="_blank" ');
-  return page(`<h1>超like 核验后台</h1><section>${form("/",'<label>UID 或微博主页链接，每行一个<textarea name="uids" required></textarea></label><button name="action" value="add">导入账号</button>')}</section>
+  return page(`<h1>超like 核验后台</h1><section>${form("/",'<label>UID 或微博主页链接，每行一个<textarea name="uids" required></textarea></label><button name="action" value="add">导入账号</button>')}${notice}</section>
   <section>${controls}<p>${job ? escape(`${job.done}/${job.total} · ${busy ? "查询中" : job.message || "批次已超时"}`) : ""}</p>
   <a href="/">刷新核验进度</a> · <a href="/export">下载历史 CSV</a></section>
   <section><h2>账号清单 · ${rows.length}</h2>${table(["UID","昵称","吴磊","张奕然","备注","操作"],rows)}</section>`);
